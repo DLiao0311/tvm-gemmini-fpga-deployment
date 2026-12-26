@@ -23,6 +23,7 @@
 #define OUTPUT_ELEMS (OUTPUT_H * OUTPUT_W * OUTPUT_C)
 #define OUTPUT_DIVISOR 1000.0f
 
+// TVM 產生的模型入口透過下列結構接收輸入與輸出緩衝區。
 struct tvmgen_default_inputs {
     void* input;
 };
@@ -34,6 +35,7 @@ struct tvmgen_default_outputs {
 int32_t tvmgen_default_run(struct tvmgen_default_inputs* inputs,
                            struct tvmgen_default_outputs* outputs);
 
+// 由 main() 選擇前處理 A（FP32）或 B（INT8 LUT），須搭配對應的模型。
 typedef void (*preprocess_fn)(const uint8_t* image, void* input);
 
 struct run_options {
@@ -166,23 +168,7 @@ static uint8_t* load_rgb_512(const char* path) {
     return resized;
 }
 
-static double now_ms(void) {
-    struct timespec timestamp;
-    clock_gettime(CLOCK_MONOTONIC, &timestamp);
-    return timestamp.tv_sec * 1000.0 + timestamp.tv_nsec * 1e-6;
-}
-
-static int compare_double(const void* lhs, const void* rhs) {
-    double a = *(const double*)lhs;
-    double b = *(const double*)rhs;
-    return (a > b) - (a < b);
-}
-
-static double percentile(const double* sorted, int count, double fraction) {
-    int index = (int)((count - 1) * fraction);
-    return sorted[index];
-}
-
+// 共用推論流程。兩個版本的 main() 都從這裡進入。
 static int run_model(const struct run_options* options,
                      size_t input_bytes,
                      preprocess_fn preprocess,
@@ -191,29 +177,32 @@ static int run_model(const struct run_options* options,
     uint8_t* image = NULL;
     void* input = NULL;
     float* output = NULL;
-    double* latencies = NULL;
 
+    // 1. 嘗試鎖住目前與後續映射的記憶體，減少換頁對量測的影響。失敗時仍繼續執行。
     if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         fprintf(stderr, "mlockall failed (ignored): %s\n", strerror(errno));
     }
 
+    // 2. 解碼為 RGB，必要時以雙線性插值縮放至 512 × 512。
     image = load_rgb_512(options->image_path);
     if (image == NULL) {
         goto cleanup;
     }
 
+    // 3. 配置 64 位元組對齊的模型緩衝區。輸入為 FP32 或 INT8，輸出為 FP32 密度圖。
     input = aligned_alloc(64, input_bytes);
     output = (float*)aligned_alloc(64, OUTPUT_ELEMS * sizeof(float));
-    latencies = (double*)malloc((size_t)options->iterations * sizeof(double));
-    if (input == NULL || output == NULL || latencies == NULL) {
+    if (input == NULL || output == NULL) {
         fprintf(stderr, "memory allocation failed\n");
         goto cleanup;
     }
     memset(output, 0, OUTPUT_ELEMS * sizeof(float));
 
+    // 將緩衝區位址交給 TVM，模型會直接寫入 output。
     struct tvmgen_default_inputs inputs = {.input = input};
     struct tvmgen_default_outputs outputs = {.output = output};
 
+    // 4. 暖機：先跑完整的前處理與推論，不計入延遲統計。
     printf("warming up (%d iters)...\n", options->warmup);
     for (int i = 0; i < options->warmup; ++i) {
         preprocess(image, input);
@@ -223,25 +212,32 @@ static int run_model(const struct run_options* options,
         }
     }
 
+    // 5. 正式量測：計時涵蓋前處理與模型執行，讀圖和後處理都在計時區間外。
     printf("benchmarking (%d iters)...\n", options->iterations);
-    double wall_start = now_ms();
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        perror("clock_gettime");
+        goto cleanup;
+    }
     for (int i = 0; i < options->iterations; ++i) {
-        double start = now_ms();
+        // 呼叫 main() 選定的前處理，再將填好的輸入交給 TVM 生成的模型入口。
         preprocess(image, input);
         if (tvmgen_default_run(&inputs, &outputs) != 0) {
             fprintf(stderr, "model execution failed at iteration %d\n", i + 1);
             goto cleanup;
         }
-        latencies[i] = now_ms() - start;
     }
-    double wall_ms = now_ms() - wall_start;
-
-    qsort(latencies, (size_t)options->iterations, sizeof(double), compare_double);
-    double latency_sum = 0.0;
-    for (int i = 0; i < options->iterations; ++i) {
-        latency_sum += latencies[i];
+    if (clock_gettime(CLOCK_MONOTONIC, &end) != 0) {
+        perror("clock_gettime");
+        goto cleanup;
     }
 
+    // 6. 將整個迴圈的耗時換算成毫秒，再除以正式推論次數。
+    double total_ms = (end.tv_sec - start.tv_sec) * 1000.0
+                    + (end.tv_nsec - start.tv_nsec) / 1e6;
+    double average_ms = total_ms / options->iterations;
+
+    // 7. 後處理：將最後一次推論的 128 × 128 密度圖逐點除以 1000，再加總估計人數。
     float density_sum = 0.0f;
     for (int i = 0; i < OUTPUT_ELEMS; ++i) {
         density_sum += output[i] / OUTPUT_DIVISOR;
@@ -249,26 +245,15 @@ static int run_model(const struct run_options* options,
 
     printf("\n=== %s ===\n", mode);
     printf("iterations   : %d\n", options->iterations);
-    printf("total wall   : %.2f ms\n", wall_ms);
-    printf("throughput   : %.2f img/s\n",
-           options->iterations / (wall_ms / 1000.0));
-    printf("latency mean : %.3f ms\n", latency_sum / options->iterations);
-    printf("latency min  : %.3f ms\n", latencies[0]);
-    printf("latency p50  : %.3f ms\n",
-           percentile(latencies, options->iterations, 0.50));
-    printf("latency p95  : %.3f ms\n",
-           percentile(latencies, options->iterations, 0.95));
-    printf("latency p99  : %.3f ms\n",
-           percentile(latencies, options->iterations, 0.99));
-    printf("latency max  : %.3f ms\n", latencies[options->iterations - 1]);
+    printf("latency mean : %.3f ms\n", average_ms);
     printf("density sum  : %.6f\n", density_sum);
     status = 0;
 
+// 8. 正常結束與錯誤路徑共用此處，釋放圖片及已配置的緩衝區。
 cleanup:
     stbi_image_free(image);
     free(input);
     free(output);
-    free(latencies);
     return status;
 }
 
