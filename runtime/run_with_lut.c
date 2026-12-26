@@ -26,3 +26,6 @@ int main(int argc, char** argv) {
                      apply_lut_nhwc,
                      "INT8-input LUT benchmark");
 }
+
+
+// e.g. ./model.elf test.jpg --warmup 5 --iterations 20
