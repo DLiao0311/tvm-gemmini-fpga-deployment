@@ -28,3 +28,5 @@ int main(int argc, char** argv) {
                      normalize_rgb_nhwc,
                      "Float-input benchmark");
 }
+
+// e.g. ./model.elf test.jpg --warmup 5 --iterations 20
