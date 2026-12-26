@@ -11,7 +11,7 @@ static void normalize_rgb_nhwc(const uint8_t* image, void* input) {
         for (int channel = 0; channel < INPUT_C; ++channel) {
             int index = i * INPUT_C + channel;
             float pixel = (float)image[index] / 255.0f;
-            buffer[index] = (pixel - k_mean[channel]) / k_std[channel];
+            buffer[index] = (pixel - k_mean[channel]) / k_std[channel];  // 原始版本使用 FP32 Input，CPU 需要逐一對 RGB Pixel 執行浮點數正規化運算，再交給模型內部進行量化。
         }
     }
 }
