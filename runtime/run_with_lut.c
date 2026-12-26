@@ -9,7 +9,7 @@ static void apply_lut_nhwc(const uint8_t* image, void* input) {
     for (int i = 0; i < INPUT_H * INPUT_W; ++i) {
         for (int channel = 0; channel < INPUT_C; ++channel) {
             int index = i * INPUT_C + channel;
-            buffer[index] = quant_lut[channel][image[index]];
+            buffer[index] = quant_lut[channel][image[index]];   // 直接進行 lut 查表
         }
     }
 }
